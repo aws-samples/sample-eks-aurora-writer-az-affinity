@@ -225,6 +225,8 @@ moves the pods again.
 Kubernetes first, so Karpenter's EC2 instances aren't orphaned:
 
 ```bash
+# render.sh needs these set, but a delete doesn't use their values.
+export WriterAz=unused DemoImageTag=unused RebalancerImageTag=unused
 ./k8s/render.sh k8s/demo | kubectl delete -f -
 ./k8s/render.sh k8s/cluster | kubectl delete -f -
 ./k8s/render.sh k8s/karpenter/10-ec2nodeclass.yaml \
