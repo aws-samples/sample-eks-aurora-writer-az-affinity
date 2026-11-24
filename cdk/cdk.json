@@ -1,0 +1,25 @@
+{
+  "app": "python3 app.py",
+  "watch": {
+    "include": [
+      "**"
+    ],
+    "exclude": [
+      "README.md",
+      "cdk*.json",
+      "requirements*.txt",
+      "**/__pycache__"
+    ]
+  },
+  "context": {
+    "clusterName": "az-affinity-demo",
+    "kubernetesVersion": "1.36",
+    "karpenterVersion": "1.14.0",
+    "engine": "aurora-mysql",
+    "@aws-cdk/aws-lambda:recognizeLayerVersion": true,
+    "@aws-cdk/core:checkSecretUsage": true,
+    "@aws-cdk/core:target-partitions": [
+      "aws"
+    ]
+  }
+}

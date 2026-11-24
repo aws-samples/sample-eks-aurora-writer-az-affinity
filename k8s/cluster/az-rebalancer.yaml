@@ -1,0 +1,32 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+# Cluster-wide pieces of the az-rebalancer, installed ONCE per cluster.
+#
+# Each application runs its own az-rebalancer in its own namespace (see
+# k8s/demo/30-az-rebalancer.yaml). These are the only shared, cluster-scoped
+# objects they all use.
+---
+# Priority for capacity grabbers. Negative, so any real pod outranks a grabber;
+# `preemptionPolicy: Never`, so a grabber can never displace anything itself.
+# A grabber can therefore prompt Karpenter to add a node, but can never take a
+# slot a real pod needs.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: az-rebalancer-capacity-grabber
+value: -100
+preemptionPolicy: Never
+globalDefault: false
+description: "az-rebalancer capacity grabbers; never preempt, always preemptible"
+---
+# Nodes are cluster-scoped: every rebalancer needs to read their zone labels.
+# Read-only, nodes only. Each app's bundle binds its own ServiceAccount to this.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: az-rebalancer-node-reader
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list"]

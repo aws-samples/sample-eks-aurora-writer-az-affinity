@@ -1,0 +1,16 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+# Namespace for the demo workload.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+  labels:
+    # The demo pod runs non-root, read-only rootfs, all capabilities dropped, so
+    # it already satisfies `restricted`. Enforced here rather than left at
+    # `privileged` so the manifest cannot quietly regress.
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted

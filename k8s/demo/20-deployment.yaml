@@ -1,0 +1,222 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+# Demo workload.
+#
+# Opted in to az-rebalancer by the `az-rebalancer/enabled: "true"` label on
+# the Deployment. Everything the rebalancer relies on is ordinary YAML here:
+#
+#   * a SOFT zone preference (preferredDuringScheduling...). The rebalancer edits
+#     only its `values`, and the patch rolls the Deployment.
+#   * maxSurge 1 / maxUnavailable 0, so that rollout never drops below strength.
+#   * a PodDisruptionBudget, which the rebalancer's evictions honour.
+#   * resource requests, which size the rebalancer's capacity grabber pods.
+#
+#   * a no-op topologySpreadConstraint (region), which switches OFF the
+#     scheduler's default zone spreading -- see the comment on it below.
+#
+# What is deliberately NOT here: any requiredDuringScheduling zone rule, any
+# zone or hostname spread constraint (they pull replicas away from the writer
+# AZ), any nodeSelector pinning a zone.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-app
+  namespace: demo
+  labels:
+    app: web-app
+    az-rebalancer/enabled: "true"
+spec:
+  # The replica stepper's changes are expected to be transient: re-applying this
+  # file resets the count. Nothing else owns this field -- there is no HPA.
+  replicas: 10
+  selector:
+    matchLabels:
+      app: web-app
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # Surge first, never dip below the desired count: the rollout that the
+      # rebalancer's patch causes adds a pod and waits for it to be Ready before
+      # removing an old one.
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: web-app
+    spec:
+      serviceAccountName: web-app
+      # The one field az-rebalancer edits. `preferred`, never `required`: if
+      # the writer's AZ has no room the pod still schedules elsewhere, and
+      # az-rebalancer moves it later once capacity exists. When a pod is
+      # Pending, Karpenter treats this preference as required first, so new
+      # nodes come up in the writer AZ unless that AZ has no capacity.
+      #
+      # ${WriterAz} is the writer's AZ at apply time (./demo.sh apply looks it
+      # up). Applying a stale value would move the whole fleet to the wrong AZ
+      # until the next rebalancer run, so there is deliberately no fixed default.
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: topology.kubernetes.io/zone
+                    operator: In
+                    values: ["${WriterAz}"]
+      # Switches off the scheduler's DEFAULT topology spreading for this pod.
+      #
+      # With no spread constraints of its own, a pod gets the cluster defaults:
+      # spread across zones and hostnames (ScheduleAnyway). That zone score is
+      # weighted the same as the zone preference above, so once most replicas
+      # are in the writer AZ it pulls replacements back to the other AZ just as
+      # hard -- observed: 10 evictions in a row, every replacement back in the
+      # old AZ. Defaults only apply when a pod defines none, so this one
+      # constraint replaces them. Every node is in the same region, so it scores
+      # all nodes equally: a no-op that leaves the zone preference in charge.
+      topologySpreadConstraints:
+        - topologyKey: topology.kubernetes.io/region
+          maxSkew: 1
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: web-app
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      volumes:
+        # Root filesystem is read-only; gunicorn writes worker heartbeat files
+        # under /tmp.
+        - name: tmp
+          emptyDir: {}
+      containers:
+        - name: web
+          # An immutable tag derived from the image's source (see ./demo.sh), so
+          # a tag always means the same bits and a pull can be skipped.
+          image: ${DemoRepositoryUri}:${DemoImageTag}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          # An eviction (from az-rebalancer or a node drain) sends SIGTERM. The
+          # sleep lets the endpoint removal reach kube-proxy first, so no new
+          # requests arrive while gunicorn finishes the in-flight ones.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          env:
+            - name: REGION
+              value: "${Region}"
+            - name: DB_ENGINE
+              value: "${DbEngine}"
+            - name: DB_CLUSTER_IDENTIFIER
+              value: "${DbClusterIdentifier}"
+            - name: DB_SECRET_ARN
+              value: "${DbSecretArn}"
+            - name: DB_WRITER_ENDPOINT
+              value: "${DbWriterEndpoint}"
+            - name: DB_READER_ENDPOINT
+              value: "${DbReaderEndpoint}"
+            - name: DB_PORT
+              value: "${DbPort}"
+            - name: DB_NAME
+              value: "${DbName}"
+            - name: REBALANCER_NAMESPACE
+              value: "demo"
+            - name: DEPLOYMENT_NAME
+              value: "web-app"
+            - name: SERVICE_NAME
+              value: "web-app"
+            - name: PDB_NAME
+              value: "web-app"
+            - name: APP_LABEL
+              value: "web-app"
+            # The only provisioning ceiling in the system: the NodePools have no
+            # `limits:` (a limit leaves pods Pending). High enough that node
+            # scale-out is observable.
+            - name: MAX_REPLICAS
+              value: "100"
+            # 2, matching the rebalancer's MIN_REPLICAS: below that it never evicts,
+            # so a demo scaled to 1 would stop converging.
+            - name: MIN_REPLICAS
+              value: "2"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            # The pod's own AZ is resolved by looking up this node's zone label.
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          resources:
+            # Also the size of the rebalancer's capacity grabber pods for this Deployment. To
+            # see Karpenter add writer-AZ nodes, scale past what existing nodes
+            # hold: only a Pending pod (real or capacity grabber) makes Karpenter provision.
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+---
+# ClusterIP only: no Ingress, LoadBalancer or NodePort. Reached through
+# `kubectl proxy` and the API server's service proxy (path `web-app:80`).
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-app
+  namespace: demo
+  labels:
+    app: web-app
+spec:
+  type: ClusterIP
+  selector:
+    app: web-app
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# The availability floor. az-rebalancer evicts through the Eviction API, so
+# this budget decides whether it may move a pod at all. Karpenter's drains use
+# the same API. Do not loosen it to make convergence faster.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: web-app
+  namespace: demo
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: web-app

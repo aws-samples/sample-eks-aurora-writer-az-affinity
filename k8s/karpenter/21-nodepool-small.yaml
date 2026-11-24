@@ -1,0 +1,83 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+# Karpenter NodePool, small instances.
+#
+# Read 20-nodepool.yaml first. This file exists so the demo's scale-out is
+# visible: small nodes mean MORE nodes for the same replica count, so
+# `kubectl get nodes` actually changes when you move the replica stepper.
+#
+# Why a second NodePool instead of adding `instance-type` to `default`
+# ---------------------------------------------------------------------
+# An instance-type restriction is a Pending-pod trap: narrow `default` to two
+# types and a real ICE event in both AZs -- observed in this account on several `.large` types in
+# us-east-1a -- leaves pods Pending with no fallback offering left.
+#
+# `spec.weight` avoids that. Karpenter evaluates NodePools in descending weight
+# order and falls THROUGH to the next when the current one cannot place a pod,
+# ICE included. So this pool shapes what normally launches, and `default`
+# (weight unset = 0, unrestricted) is still there when t3 in the writer's AZ is
+# exhausted or the AZ is gone. Deleting this file changes node sizes and nothing
+# else; deleting 20-nodepool.yaml removes the safety net.
+#
+# NEVER put a `weight` on `default`. The fallback has to be the last one tried.
+#
+# t3, not t4g
+# -----------
+# t4g is Graviton. `t4g.small` here, under `kubernetes.io/arch: ["amd64"]`,
+# matches no offering at all -- so this pool would provision nothing, silently,
+# and pods would wait for `default` instead. Relaxing the arch requirement is
+# worse: the demo image is built `--platform linux/amd64` and dies on an arm64
+# node with `exec format error`. The cluster is one architecture on purpose.
+# Graviton needs both NodePools' arch, the managed nodegroup's `ami_type`, and
+# the image build changed together.
+#
+# Sizes: t3.small is 2 vCPU / 2 GiB (max-pods 11), t3.medium 2 vCPU / 4 GiB
+# (max-pods 17). Minus the three daemonsets on every node (aws-node, kube-proxy,
+# eks-pod-identity-agent) that is roughly 8 and 14 demo pods respectively, so
+# 100 replicas needs about six new nodes. Karpenter picks whichever is cheapest
+# per pod it can actually fit.
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: demo-small
+spec:
+  # Higher than `default`'s (unset, so 0). Tried first, falls through on ICE.
+  weight: 100
+  template:
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: default
+      requirements:
+        # <<< BOTH AZs, for the same reason as 20-nodepool.yaml. >>>
+        - key: topology.kubernetes.io/zone
+          operator: In
+          values:
+            - ${AvailabilityZoneA}
+            - ${AvailabilityZoneB}
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["amd64"]
+        - key: kubernetes.io/os
+          operator: In
+          values: ["linux"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["on-demand"]
+        # The one restriction, and the only reason this file exists.
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: ["t3.small", "t3.medium"]
+      expireAfter: 720h
+
+  # No `limits:` here either -- see 20-nodepool.yaml. A ceiling on this pool
+  # would just push provisioning into `default` rather than stopping it, which
+  # makes it a confusing no-op rather than a useful cost guard. The replica
+  # stepper's MAX_REPLICAS is the ceiling in this system.
+
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 1m

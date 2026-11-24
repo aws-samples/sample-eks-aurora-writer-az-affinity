@@ -1,0 +1,179 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+# The az-rebalancer for the demo application. It lives in the app's own
+# namespace because what it does is app-specific: it follows THIS app's database
+# (DB_CLUSTER_ID) and manages the Deployments labelled az-rebalancer/enabled=true
+# in THIS namespace. Another app gets its own copy of this file in its namespace,
+# with its own DB_CLUSTER_ID. Code: rebalancer/rebalancer.py. Needs the
+# cluster-wide pieces in k8s/cluster/az-rebalancer.yaml.
+#
+# Each pass (every INTERVAL_SECONDS): read the writer AZ, update the opted-in
+# Deployments' zone preference if it changed, then move pods outside the writer
+# AZ one at a time, each only after a capacity grabber proves there is room.
+#
+#   kubectl -n demo logs deploy/az-rebalancer -f                       # decisions
+#   kubectl -n demo get jobs,pods -l az-rebalancer/capacity-grabber=true -o wide
+#   kubectl -n demo scale deploy/az-rebalancer --replicas=0            # pause (or 1)
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: az-rebalancer
+  namespace: demo
+  # No role annotation: AWS access (rds:Describe* on this app's database only)
+  # comes from the EKS Pod Identity association CDK creates for demo/az-rebalancer.
+---
+# Everything it does, all inside this namespace:
+#   deployments  get/list/patch      read opted-in apps, set the zone preference
+#   pods         get/list/delete     see where pods run; delete a capacity grabber's
+#                                    pod at once (the code only ever deletes pods
+#                                    labelled as grabbers -- app pods are EVICTED)
+#   pods/eviction create             move an app pod; the PDB can refuse
+#   jobs         get/list/create/delete   the capacity grabbers
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: az-rebalancer
+  namespace: demo
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "patch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/eviction"]
+    verbs: ["create"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: az-rebalancer
+  namespace: demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: az-rebalancer
+subjects:
+  - kind: ServiceAccount
+    name: az-rebalancer
+    namespace: demo
+---
+# Read node zones (cluster-wide, read-only). The ClusterRole is shared.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: az-rebalancer-node-reader-demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: az-rebalancer-node-reader
+subjects:
+  - kind: ServiceAccount
+    name: az-rebalancer
+    namespace: demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: az-rebalancer
+  namespace: demo
+  labels:
+    app: az-rebalancer
+spec:
+  # Exactly one. Recreate stops the old pod before starting the new one, so an
+  # update or reschedule never runs two loops at once. A gap of a few seconds is
+  # harmless: nothing here is in the pod-creation path.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: az-rebalancer
+  template:
+    metadata:
+      labels:
+        app: az-rebalancer
+    spec:
+      serviceAccountName: az-rebalancer
+      # Stopping mid-pass is safe at every point, so no long grace.
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      volumes:
+        - name: tmp           # the heartbeat file; root filesystem is read-only
+          emptyDir: {}
+      containers:
+        - name: rebalancer
+          image: ${RebalancerRepositoryUri}:${RebalancerImageTag}   # immutable, see ./demo.sh
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: AWS_REGION
+              value: "${Region}"
+            # The database THIS application follows.
+            - name: DB_CLUSTER_ID
+              value: "${DbClusterIdentifier}"
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            # Sleep between passes -- also how quickly a failover is noticed.
+            - name: INTERVAL_SECONDS
+              value: "30"
+            - name: MIN_REPLICAS
+              value: "2"
+            # Gap between the two writer reads that must agree before acting.
+            - name: SETTLE_SECONDS
+              value: "5"
+            # How often the writer AZ is re-read while a pass is waiting (for a
+            # grabber, a replacement, or the pause between moves), so a failover
+            # is noticed within this long even mid-relocation.
+            - name: WRITER_CHECK_SECONDS
+              value: "30"
+            # How long a pass waits for a capacity grabber to turn Running before
+            # leaving it (Pending) for the next pass.
+            - name: GRABBER_WAIT_SECONDS
+              value: "60"
+            # Kubernetes kills a capacity grabber this long after creation,
+            # whatever happens to this pod.
+            - name: GRABBER_TTL_SECONDS
+              value: "600"
+            # How long to wait for an evicted pod's replacement to be Ready.
+            - name: REPLACEMENT_TIMEOUT_SECONDS
+              value: "300"
+            # Pause after each replacement is Ready, before moving the next pod:
+            # warm-up time, and paces the moves. 0 = no pause.
+            - name: PAUSE_BETWEEN_EVICTIONS_SECONDS
+              value: "20"
+          # Restart the pod if the loop stops beating. Every sleep and every pass
+          # touches the file; the longest single wait is REPLACEMENT_TIMEOUT
+          # (300 s) of 5 s polls, so 5 minutes of silence means it's stuck.
+          livenessProbe:
+            exec:
+              command: ["python", "-c",
+                        "import os,sys,time; sys.exit(time.time()-os.path.getmtime('/tmp/heartbeat') > 300)"]
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp

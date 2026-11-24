@@ -1,0 +1,21 @@
+# Written by `cdk deploy --outputs-file`. Specific to one account's deploy --
+# real role ARNs, cluster name, Aurora endpoints. Regenerate, don't commit.
+#
+# There is no rendered-manifest directory to ignore: render.sh writes to stdout,
+# so the substituted YAML only ever exists inside a pipe.
+k8s/outputs.json
+
+# CDK
+cdk/cdk.out/
+cdk.out/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# macOS
+.DS_Store
+
+# CDK context cache (records the deploying account ID)
+cdk/cdk.context.json

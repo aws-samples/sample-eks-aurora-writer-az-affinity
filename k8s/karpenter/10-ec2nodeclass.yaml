@@ -1,0 +1,55 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+# Karpenter EC2NodeClass -- how nodes are built.
+#
+# Applied by you, not CDK: see k8s/README.md. Placeholders are filled in by
+# ../render.sh from the stack's outputs.
+#
+# Subnets and security groups are BOTH pinned by id, and the subnets deliberately
+# are NOT selected by a karpenter.sh/discovery tag.
+#
+# The tag idiom is the upstream-documented one and it is what this file used to do.
+# It broke: the tag's value is the cluster name, so a leftover VPC from an earlier
+# deploy of a same-named cluster carries identical tags. Karpenter resolved four
+# subnets across two VPCs, chose ones from the dead VPC, and paired them with the
+# live cluster's security group. EC2 rejects that combination:
+#
+#   InvalidParameter: Security group sg-... and subnet subnet-... belong to
+#   different networks.
+#
+# Every CreateFleet failed, so no node was ever created and pods stayed Pending
+# indefinitely -- with nothing in the pod, the Deployment, or the NodePool to
+# suggest why. Ids cannot be ambiguous, and render.sh fails loudly if an output is
+# missing, so this trades a tag lookup for two more placeholders and gets a
+# failure mode that is impossible instead of one that is silent.
+#
+# The cost: adding a third AZ means a new CfnOutput and a line here, rather than
+# just tagging a subnet. That is the right trade for a 2-AZ system whose entire
+# point is surviving the loss of one of them.
+---
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: default
+spec:
+  amiFamily: AL2023
+  amiSelectorTerms:
+    - alias: al2023@latest
+  # Referencing a pre-created instance profile (rather than `role`) is what keeps
+  # the Karpenter controller's IAM policy free of iam:*InstanceProfile actions.
+  instanceProfile: ${KarpenterNodeInstanceProfile}
+  # One private subnet per AZ, in the same order as ${AvailabilityZoneA/B}, so
+  # ${PrivateSubnetIdA} is always the subnet in ${AvailabilityZoneA}. Both are
+  # listed because Karpenter must be able to fall back to the other AZ -- that is
+  # the whole safety net for ICE and AZ outages.
+  subnetSelectorTerms:
+    - id: ${PrivateSubnetIdA}
+    - id: ${PrivateSubnetIdB}
+  # The EKS-managed cluster security group. Always was by id: EKS creates it, so
+  # it cannot carry a discovery tag of our choosing. Pinning the subnets the same
+  # way is what makes the pair guaranteed to be in one VPC.
+  securityGroupSelectorTerms:
+    - id: ${ClusterSecurityGroupId}
+  tags:
+    Name: ${ClusterName}-karpenter-node

@@ -1,0 +1,36 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+# Helm values for the Karpenter controller.
+#
+#   ./k8s/render.sh k8s/karpenter/values.yaml \
+#     | helm install karpenter oci://public.ecr.aws/karpenter/karpenter \
+#         --version 1.14.0 --namespace kube-system -f -
+#
+# The ServiceAccount is created by the chart, and carries no role annotation:
+# credentials arrive through the EKS Pod Identity association CDK created for
+# this exact namespace/name pair (kube-system/karpenter), which is why renaming
+# either below breaks the credential rather than widening it. The role behind it
+# carries the 11 scoped EC2/IAM/SSM statements the controller needs.
+serviceAccount:
+  create: true
+  name: karpenter
+
+settings:
+  clusterName: ${ClusterName}
+  clusterEndpoint: ${ClusterEndpoint}
+  # Spot interruptions, rebalance recommendations and EC2/health state changes
+  # arrive here via the four EventBridge rules CDK creates. Without this the
+  # controller has no way to drain a node before EC2 reclaims it.
+  interruptionQueue: ${KarpenterInterruptionQueue}
+
+replicas: 1
+
+controller:
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi

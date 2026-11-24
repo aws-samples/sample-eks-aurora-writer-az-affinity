@@ -1,0 +1,101 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+# ServiceAccount and RBAC for the demo app.
+#
+# Every rule here is the minimum the page needs to render, plus the single
+# `patch` the replica stepper needs. Nothing cluster-write, nothing on pods
+# beyond reading them, no access to any other namespace's secrets.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: web-app
+  namespace: demo
+  # No role annotation, on purpose: AWS credentials reach these pods through the
+  # EKS Pod Identity association CDK created for this exact namespace/name pair,
+  # not through an IRSA annotation. Renaming either therefore breaks the
+  # credential rather than widening it. The role behind it carries exactly four
+  # scoped statements: rds:DescribeDBClusters, rds:DescribeDBInstances,
+  # rds:FailoverDBCluster on the one cluster, and secretsmanager:GetSecretValue
+  # on the one generated secret.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: web-app-reader
+  namespace: demo
+rules:
+  # The Deployment the replica stepper drives. `resourceNames` pins this to the
+  # one Deployment, so this token cannot scale anything else in the namespace.
+  #
+  # This `get` is also how the page reads the declared preferred AZ: it comes out
+  # of this object's own spec.template.spec.affinity, which is the field that
+  # actually decides placement. No extra permission and no other object is
+  # involved -- deliberately, because any second copy of the AZ could disagree
+  # with the one the scheduler reads and the page would then display a value that
+  # is simply wrong.
+  #
+  # Note: Kubernetes ignores `resourceNames` for collection verbs, so the `list`
+  # here grants nothing. That is deliberate -- the app reads the Deployment with
+  # a name-scoped GET, and keeping `list` out of a separate unrestricted rule is
+  # what makes the name scoping real.
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["web-app"]
+    verbs: ["get", "list", "patch"]
+  # Pods, so the page can show where each replica landed and which AZ preference
+  # that pod is carrying in its own spec -- and the az-rebalancer's pod, its log
+  # (the "Recent decisions" table) and its capacity grabbers, which all live in
+  # this namespace too.
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list"]
+  # Service endpoints, to show which zones are serving traffic.
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list"]
+  # Read-only: the page displays the live disruption budget next to the scale
+  # control. It never modifies the PDB.
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: web-app-reader
+  namespace: demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: web-app-reader
+subjects:
+  - kind: ServiceAccount
+    name: web-app
+    namespace: demo
+---
+# Nodes are cluster-scoped, so reading their zone labels needs a ClusterRole.
+# Pods in every namespace too, read-only: the Nodes table adds up what each
+# node has handed out (requested vs allocatable), which counts every pod on it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: demo-node-reader
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: demo-node-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: demo-node-reader
+subjects:
+  - kind: ServiceAccount
+    name: web-app
+    namespace: demo
