@@ -1,10 +1,53 @@
 # Pods follow the RDS writer, without risking availability
 
-Pods in a
-multi-AZ EKS cluster **prefer** the AZ of the current Aurora writer, and follow it
-gradually when it moves. Nothing here can leave a real pod unschedulable, stall a
-rollout, or breach a PodDisruptionBudget. Being in the wrong AZ for a while is
-allowed.
+Pods in a multi-AZ Amazon EKS cluster **prefer** the Availability Zone of the current
+Aurora writer, and follow it gradually when it moves, without ever leaving a pod
+unschedulable, stalling a rollout or breaching a PodDisruptionBudget.
+
+## Deploy the demo
+
+You need a **non-production** AWS account (teardown deletes the database) with its
+credentials in your shell, plus the AWS CLI v2, `jq`, Python 3.10+, Node.js 22 or 24,
+`kubectl`, `helm` 3 and Docker.
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate   # demo.sh expects .venv here
+pip install -r cdk/requirements.txt
+npm install -g aws-cdk
+(cd cdk && cdk bootstrap)    # only if you haven't used CDK in this account and Region
+
+./demo.sh deploy             # cdk deploy; you approve the IAM changes
+./demo.sh build              # build and push both images
+./demo.sh apply              # install Karpenter, apply the Kubernetes manifests
+./demo.sh ui                 # kubectl proxy + open the demo page
+```
+
+| Command | What it does |
+|---|---|
+| `deploy` | Runs `cdk deploy`. Your IAM role gets cluster-admin access, and the EKS API only accepts your current public IP (from `checkip.amazonaws.com`). Run it again if your IP changes. |
+| `build` | Builds both images for `linux/amd64` and pushes them to ECR, tagged with a hash of their source. Skips images that are already pushed. |
+| `apply` | Installs Karpenter with Helm, then applies the NodePools and the demo app with its az-rebalancer. Safe to rerun. |
+| `ui` | Runs `kubectl proxy` and opens the demo page. Use another terminal for everything else. |
+
+Override the defaults with `OPERATOR_ROLE_ARN`, `OPERATOR_CIDR` or `DEMO_REGION`
+(us-east-1). To run each step yourself instead, see
+[Manual deploy](#manual-deploy-step-by-step).
+
+## Try it
+
+| Command | What it does |
+|---|---|
+| `./demo.sh failover` | Fails the Aurora writer over to the other AZ |
+| `./demo.sh scale 40` | Scales the demo app past what the writer AZ's nodes hold |
+| `./demo.sh logs` | Follows the az-rebalancer's decisions |
+| `./demo.sh status` | Writer and preferred AZ, pods per AZ, nodes, capacity grabbers, recent decisions |
+| `./demo.sh stop` / `start` | Pauses or resumes the az-rebalancer (pods stay put) |
+| `./demo.sh destroy` | Deletes everything after you confirm: Kubernetes objects, Karpenter's nodes, then the stack |
+
+After a failover you should see `patch_preference` within about 30 s, a rolling
+update, then `create_grabber` and `evict` until every pod is in the new writer's AZ.
+
+## How it works
 
 ```
                  az-rebalancer (one long-running pod, a pass every 30 s)
@@ -54,58 +97,71 @@ CDK creates only AWS resources. Every Kubernetes object is YAML in `k8s/`, which
 | `k8s/render.sh` | Fills `${Placeholder}` tokens from CDK's outputs, prints to stdout |
 | `demo/` | Flask demo page and Dockerfile |
 
-## Prerequisites
+## Opting a workload in
 
-- An AWS account that is **not production**: tearing down deletes the Aurora
-  cluster and its data. Export its credentials in your shell.
-- The AWS CLI v2 and `jq`
-- Python 3.10+, Node.js 22 or 24, and the AWS CDK CLI
-- `kubectl` (1.36-compatible), `helm` 3 and Docker
+1. Label the **Deployment** `az-rebalancer/enabled: "true"`.
+2. Give its pod template a soft zone preference (any starting AZ), resource
+   requests, a PDB, `maxSurge: 1` / `maxUnavailable: 0`, and the no-op
+   `topologySpreadConstraints` on `topology.kubernetes.io/region`. That last one
+   switches off the scheduler's default zone spreading, which otherwise pulls
+   replacements back to the old AZ. See `k8s/demo/20-deployment.yaml`.
+3. Give its namespace an az-rebalancer: copy `k8s/demo/30-az-rebalancer.yaml`,
+   change `namespace: demo` (and the ClusterRoleBinding's name) to the app's
+   namespace, and set `DB_CLUSTER_ID` to **that app's** database. Add a Pod
+   Identity association for `<namespace>/az-rebalancer` with `rds:Describe*` on
+   that database, as `cdk/az_affinity/rebalancer.py` does for `demo`.
 
-From the repo root (`demo.sh` expects the virtual environment at `.venv`):
+Several apps in one namespace that follow the same database share that
+namespace's az-rebalancer: label each Deployment and it handles them all, each with
+its own capacity grabbers. Apps that follow different databases go in their own
+namespaces, each with its own az-rebalancer.
 
-```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r cdk/requirements.txt
-npm install -g aws-cdk
-```
+Requirements: at least 2 replicas (the rebalancer never evicts below that), a
+`matchLabels`-only selector, a name of at most 63 characters, and clean shutdown on
+SIGTERM.
 
-> **Not used CDK in this account and Region before?** Bootstrap it once, or
-> `./demo.sh deploy` fails:
->
-> ```bash
-> (cd cdk && cdk bootstrap)
-> ```
+To opt out, remove the label. The preference stays as it last was, and nothing
+moves the pods again.
 
-## Quick start: `./demo.sh` does everything
+## Demo-grade choices
 
-You don't need any of the manual steps further down. Run these four commands from
-the repo root, in order:
+- Encryption at rest uses AWS managed keys (Aurora, Secrets Manager, ECR,
+  CloudWatch Logs) and SSE-SQS for the queue. Use customer managed KMS keys
+  where your data classification or compliance framework requires them.
+- The database secret is not rotated, and deletion protection is off so
+  `cdk destroy` removes everything. Turn on both for any non-demo use.
+- Single NAT gateway. 7-day backups, `RemovalPolicy.DESTROY`. ECR repos are
+  `empty_on_delete`.
+- Aurora Serverless v2 with scale-to-zero (0–2 ACU, auto-pauses after 5 min
+  idle), so a demo left running costs storage, not instance hours. Both members
+  pause and resume together (the reader is promotion tier 1), and a failover
+  still moves the writer to the other AZ. Nothing holds a connection while
+  idle: pod health checks don't touch the database, and the page only probes it
+  while a browser has it open. Expect ~15 s on the first page load after a
+  pause. The rebalancer is unaffected (it only uses the RDS API, which
+  works while the database is paused). Scale-to-zero needs Aurora MySQL ≥ 3.08 or
+  PostgreSQL ≥ 13.15; the pinned defaults qualify.
+- `MAX_REPLICAS` (100) on the demo is the only provisioning ceiling: the
+  NodePools have no `limits:` on purpose.
+- `k8s/karpenter/21-nodepool-small.yaml` narrows to `t3.small`/`t3.medium` so
+  scale-out is visible. It is safe only because the unrestricted `default` pool
+  sits below it by `weight`.
+- Re-applying `k8s/demo/20-deployment.yaml` resets replicas to 10. Its zone
+  preference is rendered from the writer's current AZ (`${WriterAz}`, looked up by
+  `./demo.sh apply`), so re-applying doesn't move pods to a stale AZ.
 
-```bash
-./demo.sh deploy
-./demo.sh build
-./demo.sh apply
-./demo.sh ui
-```
+## Troubleshooting
 
-| Command | What it does |
+| Symptom | Cause |
 |---|---|
-| `./demo.sh deploy` | Reads your IAM role from `aws sts get-caller-identity` and gives it cluster-admin access to EKS (`operatorRoleArn`). Looks up your public IP with `checkip.amazonaws.com` and makes it the only address the EKS API accepts (`operatorCidr`, as a `/32`). Runs `cdk deploy`, which asks you to approve the IAM changes, then writes the stack outputs to `k8s/outputs.json` and checks that every placeholder in `k8s/` resolves. Set `OPERATOR_ROLE_ARN` or `OPERATOR_CIDR` to override either value. If your IP changes, run it again. |
-| `./demo.sh build` | Logs Docker in to ECR. Tags each image with a hash of its source directory, builds it for `linux/amd64` and pushes it. An image whose tag is already in ECR is skipped, so running it again after no change does nothing. `./demo.sh build demo` or `./demo.sh build rebalancer` builds just one. |
-| `./demo.sh apply` | Updates your kubeconfig and looks up the Aurora writer's current AZ. Checks that the images for the current source are in ECR. Then applies, in order: the namespace and the az-rebalancer's cluster-wide pieces; Karpenter `1.14.0` with Helm, waiting until it's ready; the EC2NodeClass and NodePools; and the demo app with its own az-rebalancer. Waits for the rollout to finish. Safe to run again. |
-| `./demo.sh ui` | Starts `kubectl proxy` and opens the demo page. Ctrl-C stops it. |
-
-Then, to watch it work:
-
-| Command | What it does |
-|---|---|
-| `./demo.sh failover` | Fails the Aurora writer over to the other AZ. |
-| `./demo.sh scale 40` | Scales the demo app to 40 replicas, more than the writer AZ's nodes hold. |
-| `./demo.sh logs` | Follows the az-rebalancer's decisions. |
-| `./demo.sh status` | Prints the writer and preferred AZ, pods per AZ, nodes, capacity grabbers and recent decisions. |
-| `./demo.sh stop` / `start` | Stops the az-rebalancer and deletes its capacity grabbers, or starts it again. Pods stay where they are while it's stopped. |
-| `./demo.sh destroy` | Deletes everything after you confirm: the Kubernetes objects, Karpenter and the nodes it launched, then the stack (`cdk destroy`). |
+| `ModuleNotFoundError: No module named 'aws_cdk'` | The venv isn't activated |
+| Rebalancer logs `pass_failed` with `AccessDenied` from RDS | Pod Identity association missing, or the ServiceAccount isn't `demo/az-rebalancer` |
+| Rebalancer logs `HTTP 403` | RBAC missing in that app namespace (step 3 of "Opting a workload in") |
+| Rebalancer logs `writer_az_unsettled` | Mid-failover; the next pass (30 s) retries |
+| Rebalancer logs `skip_not_settled` repeatedly | The Deployment isn't fully rolled out and Ready; check `kubectl rollout status` |
+| A capacity grabber stays Pending | No capacity in the writer AZ (ICE), or nothing the app could run on. `kubectl -n demo describe pod <capacity grabber>` and Karpenter's logs. Nothing is evicted meanwhile |
+| Rebalancer logs `evict_blocked_by_pdb` | The PDB allows no disruption right now; retried next pass |
+| Pods `exec format error` | Image built without `--platform linux/amd64` |
 
 ## Manual deploy, step by step
 
@@ -191,7 +247,7 @@ the PDB, **the rebalancer's capacity grabbers**, its status and its recent decis
 (read from its log). Controls: fail over Aurora, and scale the Deployment. A "How it
 works" card at the top highlights which step the system is in right now.
 
-## Day-to-day
+### Day-to-day
 
 `./demo.sh logs`, `status`, `stop` and `start` wrap these:
 
@@ -206,60 +262,7 @@ kubectl -n demo get pods -l az-rebalancer/capacity-grabber=true -o wide
 kubectl -n demo scale deploy/az-rebalancer --replicas=0   # or 1
 ```
 
-## Opting a workload in
-
-1. Label the **Deployment** `az-rebalancer/enabled: "true"`.
-2. Give its pod template a soft zone preference (any starting AZ), resource
-   requests, a PDB, `maxSurge: 1` / `maxUnavailable: 0`, and the no-op
-   `topologySpreadConstraints` on `topology.kubernetes.io/region`. That last one
-   switches off the scheduler's default zone spreading, which otherwise pulls
-   replacements back to the old AZ. See `k8s/demo/20-deployment.yaml`.
-3. Give its namespace an az-rebalancer: copy `k8s/demo/30-az-rebalancer.yaml`,
-   change `namespace: demo` (and the ClusterRoleBinding's name) to the app's
-   namespace, and set `DB_CLUSTER_ID` to **that app's** database. Add a Pod
-   Identity association for `<namespace>/az-rebalancer` with `rds:Describe*` on
-   that database, as `cdk/az_affinity/rebalancer.py` does for `demo`.
-
-Several apps in one namespace that follow the same database share that
-namespace's az-rebalancer: label each Deployment and it handles them all, each with
-its own capacity grabbers. Apps that follow different databases go in their own
-namespaces, each with its own az-rebalancer.
-
-Requirements: at least 2 replicas (the rebalancer never evicts below that), a
-`matchLabels`-only selector, a name of at most 63 characters, and clean shutdown on
-SIGTERM.
-
-To opt out, remove the label. The preference stays as it last was, and nothing
-moves the pods again.
-
-## Demo-grade choices
-
-- Encryption at rest uses AWS managed keys (Aurora, Secrets Manager, ECR,
-  CloudWatch Logs) and SSE-SQS for the queue. Use customer managed KMS keys
-  where your data classification or compliance framework requires them.
-- The database secret is not rotated, and deletion protection is off so
-  `cdk destroy` removes everything. Turn on both for any non-demo use.
-- Single NAT gateway. 7-day backups, `RemovalPolicy.DESTROY`. ECR repos are
-  `empty_on_delete`.
-- Aurora Serverless v2 with scale-to-zero (0–2 ACU, auto-pauses after 5 min
-  idle), so a demo left running costs storage, not instance hours. Both members
-  pause and resume together (the reader is promotion tier 1), and a failover
-  still moves the writer to the other AZ. Nothing holds a connection while
-  idle: pod health checks don't touch the database, and the page only probes it
-  while a browser has it open. Expect ~15 s on the first page load after a
-  pause. The rebalancer is unaffected (it only uses the RDS API, which
-  works while the database is paused). Scale-to-zero needs Aurora MySQL ≥ 3.08 or
-  PostgreSQL ≥ 13.15; the pinned defaults qualify.
-- `MAX_REPLICAS` (100) on the demo is the only provisioning ceiling: the
-  NodePools have no `limits:` on purpose.
-- `k8s/karpenter/21-nodepool-small.yaml` narrows to `t3.small`/`t3.medium` so
-  scale-out is visible. It is safe only because the unrestricted `default` pool
-  sits below it by `weight`.
-- Re-applying `k8s/demo/20-deployment.yaml` resets replicas to 10. Its zone
-  preference is rendered from the writer's current AZ (`${WriterAz}`, looked up by
-  `./demo.sh apply`), so re-applying doesn't move pods to a stale AZ.
-
-## Teardown
+### Teardown
 
 `./demo.sh destroy` does all of this. By hand, delete the Kubernetes objects first,
 so Karpenter's EC2 instances aren't left running:
@@ -274,19 +277,6 @@ export WriterAz=unused DemoImageTag=unused RebalancerImageTag=unused
 helm uninstall karpenter -n kube-system
 cd cdk && cdk destroy --context operatorRoleArn=<arn> --context operatorCidr=<cidr>
 ```
-
-## Troubleshooting
-
-| Symptom | Cause |
-|---|---|
-| `ModuleNotFoundError: No module named 'aws_cdk'` | The venv isn't activated |
-| Rebalancer logs `pass_failed` with `AccessDenied` from RDS | Pod Identity association missing, or the ServiceAccount isn't `demo/az-rebalancer` |
-| Rebalancer logs `HTTP 403` | RBAC missing in that app namespace (step 3 of "Opting a workload in") |
-| Rebalancer logs `writer_az_unsettled` | Mid-failover; the next pass (30 s) retries |
-| Rebalancer logs `skip_not_settled` repeatedly | The Deployment isn't fully rolled out and Ready; check `kubectl rollout status` |
-| A capacity grabber stays Pending | No capacity in the writer AZ (ICE), or nothing the app could run on. `kubectl -n demo describe pod <capacity grabber>` and Karpenter's logs. Nothing is evicted meanwhile |
-| Rebalancer logs `evict_blocked_by_pdb` | The PDB allows no disruption right now; retried next pass |
-| Pods `exec format error` | Image built without `--platform linux/amd64` |
 
 ## Security
 
