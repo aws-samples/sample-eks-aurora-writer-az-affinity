@@ -70,6 +70,13 @@ pip install -r cdk/requirements.txt
 npm install -g aws-cdk
 ```
 
+> **Not used CDK in this account and Region before?** Bootstrap it once, or
+> `./demo.sh deploy` fails:
+>
+> ```bash
+> (cd cdk && cdk bootstrap)
+> ```
+
 ## Quick start: `./demo.sh` does everything
 
 You don't need any of the manual steps further down. Run these four commands from
