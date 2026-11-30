@@ -35,7 +35,7 @@ rebalancer stops, pods stay where they are and keep serving.
 ## What's here
 
 CDK creates only AWS resources. Every Kubernetes object is YAML in `k8s/`, which
-you apply by hand.
+`./demo.sh apply` applies for you (or you apply it by hand).
 
 | Path | What it is |
 |---|---|
@@ -54,31 +54,15 @@ you apply by hand.
 | `k8s/render.sh` | Fills `${Placeholder}` tokens from CDK's outputs, prints to stdout |
 | `demo/` | Flask demo page and Dockerfile |
 
-## Quick start: `./demo.sh`
-
-Every step below is wrapped in one script. With the demo account's credentials exported:
-
-```bash
-./demo.sh deploy        # cdk deploy (you approve IAM changes) + refresh k8s/outputs.json
-./demo.sh build         # build + push both images (or: build rebalancer | build demo)
-./demo.sh apply         # apply every manifest, restart the demo app
-./demo.sh ui            # kubectl proxy + open the page
-./demo.sh status        # writer AZ, pods per AZ, nodes, capacity grabbers, recent decisions
-./demo.sh scale 40      # push past what the writer-AZ nodes hold
-./demo.sh failover      # move the Aurora writer
-./demo.sh logs          # follow the az-rebalancer's decisions
-./demo.sh stop | start  # stop / start the az-rebalancer
-```
-
-The sections below are what the script does, step by step.
-
 ## Prerequisites
 
-- Python 3.10+, Node 22/24
-- `kubectl` (1.36-compatible) and `helm` 3
-- Docker
-- Credentials for a **non-production** account. `cdk destroy` deletes the Aurora
-  cluster and its data.
+- An AWS account that is **not production**: tearing down deletes the Aurora
+  cluster and its data. Export its credentials in your shell.
+- The AWS CLI v2 and `jq`
+- Python 3.10+, Node.js 22 or 24, and the AWS CDK CLI
+- `kubectl` (1.36-compatible), `helm` 3 and Docker
+
+From the repo root (`demo.sh` expects the virtual environment at `.venv`):
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
@@ -86,7 +70,43 @@ pip install -r cdk/requirements.txt
 npm install -g aws-cdk
 ```
 
-## 1. Deploy the AWS resources
+## Quick start: `./demo.sh` does everything
+
+You don't need any of the manual steps further down. Run these four commands from
+the repo root, in order:
+
+```bash
+./demo.sh deploy
+./demo.sh build
+./demo.sh apply
+./demo.sh ui
+```
+
+| Command | What it does |
+|---|---|
+| `./demo.sh deploy` | Reads your IAM role from `aws sts get-caller-identity` and gives it cluster-admin access to EKS (`operatorRoleArn`). Looks up your public IP with `checkip.amazonaws.com` and makes it the only address the EKS API accepts (`operatorCidr`, as a `/32`). Runs `cdk deploy`, which asks you to approve the IAM changes, then writes the stack outputs to `k8s/outputs.json` and checks that every placeholder in `k8s/` resolves. Set `OPERATOR_ROLE_ARN` or `OPERATOR_CIDR` to override either value. If your IP changes, run it again. |
+| `./demo.sh build` | Logs Docker in to ECR. Tags each image with a hash of its source directory, builds it for `linux/amd64` and pushes it. An image whose tag is already in ECR is skipped, so running it again after no change does nothing. `./demo.sh build demo` or `./demo.sh build rebalancer` builds just one. |
+| `./demo.sh apply` | Updates your kubeconfig and looks up the Aurora writer's current AZ. Checks that the images for the current source are in ECR. Then applies, in order: the namespace and the az-rebalancer's cluster-wide pieces; Karpenter `1.14.0` with Helm, waiting until it's ready; the EC2NodeClass and NodePools; and the demo app with its own az-rebalancer. Waits for the rollout to finish. Safe to run again. |
+| `./demo.sh ui` | Starts `kubectl proxy` and opens the demo page. Ctrl-C stops it. |
+
+Then, to watch it work:
+
+| Command | What it does |
+|---|---|
+| `./demo.sh failover` | Fails the Aurora writer over to the other AZ. |
+| `./demo.sh scale 40` | Scales the demo app to 40 replicas, more than the writer AZ's nodes hold. |
+| `./demo.sh logs` | Follows the az-rebalancer's decisions. |
+| `./demo.sh status` | Prints the writer and preferred AZ, pods per AZ, nodes, capacity grabbers and recent decisions. |
+| `./demo.sh stop` / `start` | Stops the az-rebalancer and deletes its capacity grabbers, or starts it again. Pods stay where they are while it's stopped. |
+| `./demo.sh destroy` | Deletes everything after you confirm: the Kubernetes objects, Karpenter and the nodes it launched, then the stack (`cdk destroy`). |
+
+## Manual deploy, step by step
+
+Only if you'd rather run each step yourself, or want to see what `demo.sh` does.
+Each step is one `demo.sh` command. Run everything from the repo root unless a
+step says otherwise.
+
+### 1. Deploy the AWS resources (`./demo.sh deploy`)
 
 `operatorRoleArn` is the IAM role that gets cluster-admin `kubectl` access. Use the
 `iam::…:role/Name` form, not an `sts::…:assumed-role/…` session ARN.
@@ -104,34 +124,44 @@ cd .. && ./k8s/render.sh --check        # every placeholder resolves? applies no
 ```
 
 Optional context values: `clusterName` (`az-affinity-demo`), `kubernetesVersion`
-(`1.36`), `engine` (`aurora-mysql` or `aurora-postgresql`), `engineVersion`,
+(`1.36`), `engine` (`aurora-mysql` or `aurora-postgresql`) and `engineVersion`.
 
+### 2. Build and push the two images (`./demo.sh build`)
 
-## 2. Build and push the two images
-
-CDK creates the ECR repositories, not the images. The ready-made commands, with
-your account filled in, are stack outputs. Run them from the repo root:
+CDK creates the ECR repositories, not the images. The build commands, with your
+account filled in, are stack outputs. ECR tags are immutable, so pick a new tag
+for every build (`demo.sh` uses a hash of the source):
 
 ```bash
-eval "$(jq -r '.AzAffinityStack.RebalancerBuildAndPushCommand' k8s/outputs.json)"
-eval "$(jq -r '.AzAffinityStack.BuildAndPushCommand' k8s/outputs.json)"   # demo app
+export DemoImageTag=v1 RebalancerImageTag=v1
+TAG=$RebalancerImageTag; eval "$(jq -r '.AzAffinityStack.RebalancerBuildAndPushCommand' k8s/outputs.json)"
+TAG=$DemoImageTag;       eval "$(jq -r '.AzAffinityStack.BuildAndPushCommand' k8s/outputs.json)"
 ```
 
 `--platform linux/amd64` (already in those commands) matters on Apple Silicon:
 the NodePools are amd64.
 
-## 3. Apply the Kubernetes half
+### 3. Apply the Kubernetes half (`./demo.sh apply`)
+
+The manifests need three values at apply time: the writer's current AZ, and the
+two image tags from step 2 (still exported).
 
 ```bash
 aws eks update-kubeconfig --name az-affinity-demo --region <region>
+
+DB=$(jq -r '.AzAffinityStack.DbClusterIdentifier' k8s/outputs.json)
+WRITER=$(aws rds describe-db-clusters --db-cluster-identifier "$DB" \
+  --query 'DBClusters[0].DBClusterMembers[?IsClusterWriter].DBInstanceIdentifier' --output text)
+export WriterAz=$(aws rds describe-db-instances --db-instance-identifier "$WRITER" \
+  --query 'DBInstances[0].AvailabilityZone' --output text)
 
 # The namespace, and the az-rebalancer's cluster-wide pieces (once per cluster).
 ./k8s/render.sh k8s/demo/00-namespace.yaml k8s/cluster | kubectl apply -f -
 
 # Karpenter: controller, then the resources it reconciles.
 ./k8s/render.sh k8s/karpenter/values.yaml \
-  | helm install karpenter oci://public.ecr.aws/karpenter/karpenter \
-      --version 1.14.0 --namespace kube-system -f -
+  | helm upgrade --install karpenter oci://public.ecr.aws/karpenter/karpenter \
+      --version 1.14.0 --namespace kube-system --wait -f -
 ./k8s/render.sh k8s/karpenter/10-ec2nodeclass.yaml \
     k8s/karpenter/20-nodepool.yaml k8s/karpenter/21-nodepool-small.yaml | kubectl apply -f -
 
@@ -139,7 +169,7 @@ aws eks update-kubeconfig --name az-affinity-demo --region <region>
 ./k8s/render.sh k8s/demo | kubectl apply -f -
 ```
 
-## 4. Open the demo page
+### 4. Open the demo page (`./demo.sh ui`)
 
 The demo has no public endpoint (ClusterIP only). Reach it through the API server:
 
@@ -155,6 +185,8 @@ the PDB, **the rebalancer's capacity grabbers**, its status and its recent decis
 works" card at the top highlights which step the system is in right now.
 
 ## Day-to-day
+
+`./demo.sh logs`, `status`, `stop` and `start` wrap these:
 
 ```bash
 # Follow every decision (one JSON line each; routine status lines only when they change)
@@ -200,7 +232,7 @@ moves the pods again.
   where your data classification or compliance framework requires them.
 - The database secret is not rotated, and deletion protection is off so
   `cdk destroy` removes everything. Turn on both for any non-demo use.
-- Single NAT gateway. 1-day backups, `RemovalPolicy.DESTROY`. ECR repos are
+- Single NAT gateway. 7-day backups, `RemovalPolicy.DESTROY`. ECR repos are
   `empty_on_delete`.
 - Aurora Serverless v2 with scale-to-zero (0–2 ACU, auto-pauses after 5 min
   idle), so a demo left running costs storage, not instance hours. Both members
@@ -222,7 +254,8 @@ moves the pods again.
 
 ## Teardown
 
-Kubernetes first, so Karpenter's EC2 instances aren't orphaned:
+`./demo.sh destroy` does all of this. By hand, delete the Kubernetes objects first,
+so Karpenter's EC2 instances aren't left running:
 
 ```bash
 # render.sh needs these set, but a delete doesn't use their values.

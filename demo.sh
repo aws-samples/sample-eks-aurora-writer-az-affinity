@@ -6,7 +6,7 @@
 #
 #   ./demo.sh deploy        cdk deploy (asks you to approve IAM changes), refresh k8s/outputs.json
 #   ./demo.sh build [what]  build + push images: rebalancer | demo | all (default)
-#   ./demo.sh apply         apply all Kubernetes manifests, restart the demo app
+#   ./demo.sh apply         install Karpenter, apply every Kubernetes manifest
 #   ./demo.sh start         start the az-rebalancer (it checks every 30 s)
 #   ./demo.sh stop          stop it and delete its capacity grabbers (app pods stay put)
 #   ./demo.sh logs          follow the az-rebalancer's decisions
@@ -14,6 +14,7 @@
 #   ./demo.sh scale N       scale the demo app to N replicas
 #   ./demo.sh failover      fail over the Aurora writer to the other AZ
 #   ./demo.sh ui            kubectl proxy + open the demo page
+#   ./demo.sh destroy       delete everything: Kubernetes objects, Karpenter's nodes, the stack
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -21,6 +22,7 @@ STACK=AzAffinityStack
 OUTPUTS=k8s/outputs.json
 NS_APP=demo
 NS_RB=demo           # the az-rebalancer runs in the app's own namespace
+KARPENTER_VERSION=1.14.0
 
 out() { jq -r ".${STACK}.$1" "$OUTPUTS"; }
 
@@ -51,19 +53,29 @@ cmd_logs() {
   kubectl -n "$NS_RB" logs deploy/az-rebalancer -f --tail=50
 }
 
-cmd_deploy() {
-  need_aws
-  local arn role
-  arn=$(aws sts get-caller-identity --query Arn --output text)
-  # assumed-role/<Role>/<session> -> the role ARN that EKS access entries accept
-  role="${OPERATOR_ROLE_ARN:-$(echo "$arn" | sed -E 's#^arn:aws:sts::([0-9]+):assumed-role/([^/]+)/.*#arn:aws:iam::\1:role/\2#')}"
-  # Who may reach the EKS API endpoint: your current public IP unless
-  # OPERATOR_CIDR is set (comma-separate several). Redeploy if your IP changes.
-  local cidr
-  cidr="${OPERATOR_CIDR:-$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')/32}"
+# The IAM role that gets cluster-admin kubectl access: the one in this shell.
+# assumed-role/<Role>/<session> -> the role ARN that EKS access entries accept.
+operator_role() {
+  echo "${OPERATOR_ROLE_ARN:-$(aws sts get-caller-identity --query Arn --output text \
+    | sed -E 's#^arn:aws:sts::([0-9]+):assumed-role/([^/]+)/.*#arn:aws:iam::\1:role/\2#')}"
+}
+
+# Who may reach the EKS API endpoint: your current public IP unless
+# OPERATOR_CIDR is set (comma-separate several). Redeploy if your IP changes.
+operator_cidr() {
+  echo "${OPERATOR_CIDR:-$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')/32}"
+}
+
+cdk_cmd() {  # cdk <command> with the two required context values
+  local role cidr; role=$(operator_role); cidr=$(operator_cidr)
   echo "operatorRoleArn: $role"
   echo "operatorCidr:    $cidr"
-  ( cd cdk && source ../.venv/bin/activate && cdk deploy --context operatorRoleArn="$role" --context operatorCidr="$cidr" )
+  ( cd cdk && source ../.venv/bin/activate && cdk "$@" --context operatorRoleArn="$role" --context operatorCidr="$cidr" )
+}
+
+cmd_deploy() {
+  need_aws
+  cdk_cmd deploy
   refresh_outputs
 }
 
@@ -119,6 +131,11 @@ cmd_apply() {
     image_exists "$(out RebalancerRepositoryUri)" "$RebalancerImageTag" ||
     { echo "Images for the current source aren't in ECR -- run ./demo.sh build first." >&2; exit 1; }
   ./k8s/render.sh k8s/demo/00-namespace.yaml k8s/cluster | kubectl apply -f -
+  # Karpenter's controller and CRDs first: the EC2NodeClass and NodePools below
+  # can't be applied until the CRDs exist. upgrade --install is safe to rerun.
+  ./k8s/render.sh k8s/karpenter/values.yaml \
+    | helm upgrade --install karpenter oci://public.ecr.aws/karpenter/karpenter \
+        --version "$KARPENTER_VERSION" --namespace kube-system --wait -f -
   ./k8s/render.sh k8s/karpenter/10-ec2nodeclass.yaml \
       k8s/karpenter/20-nodepool.yaml k8s/karpenter/21-nodepool-small.yaml | kubectl apply -f -
   ./k8s/render.sh k8s/demo | kubectl apply -f -
@@ -171,6 +188,26 @@ cmd_ui() {
   kubectl proxy
 }
 
+cmd_destroy() {
+  need_aws; kubeconfig
+  echo "This deletes the demo, Karpenter and its nodes, then the whole stack: the"
+  echo "EKS cluster, the Aurora cluster and its data, and the ECR images."
+  read -r -p "Type 'destroy' to continue: " answer
+  [ "$answer" = destroy ] || { echo "Nothing deleted."; exit 1; }
+  # render.sh needs these set, but a delete doesn't use their values.
+  export WriterAz=unused DemoImageTag=unused RebalancerImageTag=unused
+  ./k8s/render.sh k8s/demo | kubectl delete --ignore-not-found -f -
+  ./k8s/render.sh k8s/cluster | kubectl delete --ignore-not-found -f -
+  # Deleting the NodePools makes Karpenter terminate its nodes. Wait for that
+  # before removing Karpenter, or its EC2 instances are left running.
+  ./k8s/render.sh k8s/karpenter/10-ec2nodeclass.yaml \
+      k8s/karpenter/20-nodepool.yaml k8s/karpenter/21-nodepool-small.yaml \
+    | kubectl delete --ignore-not-found --wait -f -
+  kubectl wait --for=delete node -l karpenter.sh/nodepool --timeout=15m 2>/dev/null || true
+  helm uninstall karpenter -n kube-system --wait 2>/dev/null || true
+  cdk_cmd destroy --force
+}
+
 case "${1:-}" in
   deploy)      cmd_deploy ;;
   build)       cmd_build "${2:-all}" ;;
@@ -182,5 +219,6 @@ case "${1:-}" in
   scale)       cmd_scale "${2:-}" ;;
   failover)    cmd_failover ;;
   ui)          cmd_ui ;;
+  destroy)     cmd_destroy ;;
   *) awk 'NR>1 && /Copyright|SPDX/ {next} NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0"; exit 1 ;;
 esac
